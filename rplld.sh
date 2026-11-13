@@ -5,6 +5,7 @@ set -e
 SCMD_PROJECT_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 source "$SCMD_PROJECT_DIR/pipeline_runtime.sh"
 source "$SCMD_PROJECT_DIR/disabled_config.sh"
+source "$SCMD_PROJECT_DIR/job_pool.sh"
 
 ORBIT_SAMPLES="${ORBIT_SAMPLES:-10000000}"
 
@@ -40,15 +41,13 @@ prepare_node_weights() (
 # cwd. Each invocation captures output in its worker's private directory.
 run_bnb() (
     local K="$1"
-    local GRAPH_ABS GRAPH_QUOTED
+    local GRAPH_ABS
     GRAPH_ABS=$(realpath -- "$2") || return 1
-    # bnb embeds argv[2] in a shell command; preserve its quoted-path contract.
-    GRAPH_QUOTED="'${GRAPH_ABS//\'/\'\\\'\'}'"
     BNB_OUTPUT_FILE=$(mktemp "$PWD/.bnb_output.XXXXXXXX") || return 1
     export BNB_OUTPUT_FILE
     trap 'rm -f -- "$BNB_OUTPUT_FILE"' EXIT
     cd -- "$BLANT_RESOURCE_DIR" || return 1
-    "$SCMD_PROJECT_DIR/bnb" "$K" "$GRAPH_QUOTED"
+    "$SCMD_PROJECT_DIR/bnb" "$K" "$GRAPH_ABS"
 )
 
 # Node-dependent work is calibrated to a 1,000-node graph.  EFFECTIVE_N is
@@ -392,7 +391,7 @@ configure_node_scaled_parameters() {
 }
 
 # Build the constraint schedule backward from the final round. For evb the
-# previous value is exactly 1.25 times the next value. The encoded degb value
+# previous value is exactly ROUND_BACKWARD_FACTOR times the next value. The encoded degb value
 # and hdgb are positive integers, so each backward multiplication is rounded
 # to the nearest integer. Consequently, ROUNDS=1 uses the tightest values
 # immediately, while
@@ -530,7 +529,7 @@ fi
 
 # PIS uses one target vector, unit weights, and one error range fixed from the
 # graph entering PIS.  The state is initialized for both generated and supplied
-# base graphs because evc1 and evc3 must be compared under the same objective.
+# base graphs because evc1 and evc2 must be compared under the same objective.
 PIS_TARGET_VEC="pis_target_vec.tmp"
 PIS_CURRENT_RSEAS=""
 PIS_RSEAS_E=0.0
@@ -614,7 +613,7 @@ make_pis_increase_candidate() {
     EVC2_SCORE=$(pis_graph_rseas "$EVC2_CANDIDATE")
 
     # Prefer evc1 on an exact tie so the old PIS behavior remains the stable
-    # tie-breaker. evc3 is selected only when its measured RSEAS is lower.
+    # tie-breaker. evc2 is selected only when its measured RSEAS is lower.
     if awk -v EVC2="$EVC2_SCORE" -v EVC1="$EVC1_SCORE" \
         'BEGIN { exit !(EVC2 < EVC1) }'; then
         mv "$EVC2_CANDIDATE" "$OUTPUT_CANDIDATE"
@@ -626,14 +625,14 @@ make_pis_increase_candidate() {
 }
 
 # Initialize the fixed PIS objective for every run. This is needed even for a
-# generated base so evc1 and evc3 can be compared fairly.
+# generated base so evc1 and evc2 can be compared fairly.
 local_pis_initial_vec=$(mktemp ".pis_initial_vec.XXXXXX")
 local_pis_initial_displ=$(mktemp ".pis_initial_displ.XXXXXX")
 
 run_bnb "$GRAPHLET_K" "$TARGET" > "$PIS_TARGET_VEC"
 run_bnb "$GRAPHLET_K" "$PRE_INIT_SYNTH" > "$local_pis_initial_vec"
 
-read -r PIS_WORST_INDEX PIS_WORST_GRAPHLET PIS_MAX_ERROR PIS_RSEAS_E \
+read -r _ _ _ PIS_RSEAS_E \
     < <(log_error_summary "$local_pis_initial_vec" "$PIS_TARGET_VEC")
 
 displ "$local_pis_initial_vec" "$PIS_TARGET_VEC" "$local_pis_initial_displ"
@@ -826,9 +825,6 @@ ec[71]=0;   # Open a paw into a box and move a leaf; every degree stays fixed.
 ec[72]=0;   # Exchange two edges between a triangle and a branch.
 # Modes 73..95 retain the default ec=0: all learned inverses preserve edge count.
 
-BASELINE_DIR="baseline"
-mkdir -p "$BASELINE_DIR"
-
 # Keep each worker's mutable scratch files private. BLANT-backed bnb calls
 # share only the resource directory through run_bnb.
 prepare_parallel_worker() {
@@ -847,7 +843,10 @@ prepare_parallel_worker() {
     # Other tools can still use project-local executables in this directory.
     # run_bnb explicitly selects BLANT_RESOURCE_DIR for BLANT and its resources.
     for TOOL in "$ROOT_DIR"/*; do
-        if [ ! -f "$TOOL" ]; then
+        # Skip non-files and names already copied above: on filesystems that
+        # mark every file executable (e.g. a Windows checkout under /mnt/c),
+        # f0.txt would otherwise be linked over its own copy.
+        if [ ! -f "$TOOL" ] || [ -e "$WORK_DIR/${TOOL##*/}" ]; then
             continue
         fi
 
@@ -910,7 +909,7 @@ EOF_PY
 #
 # An EVC candidate is allowed precisely when
 #
-#   |log(target_ev)-log(|after_ev|)| < 0.2*evb
+#   |log(target_ev)-log(|after_ev|)| < 0.002*evb
 #
 # or when it is strictly closer to the target eigenvalue than the current
 # graph. The absolute value applies to after_ev exactly as specified.
@@ -1319,22 +1318,17 @@ run_round() {
         # EVC worker computes only its own after-change eigenvalue.
         local TARGET_EV_FILE="$EVC_DIR/target.ev"
         local CURRENT_EV_FILE="$EVC_DIR/current.ev"
-        local TARGET_EV CURRENT_EV EVC_REFERENCE
-        local EVC_REFERENCE_STATUS EVC_REFERENCE_AFTER_DISTANCE
-        local CURRENT_EV_DISTANCE EVC_DISTANCE_LIMIT EVC_REFERENCE_REASON
+        local TARGET_EV CURRENT_EV
 
         "$EVS_ABS" "$TARGET_ABS" > "$TARGET_EV_FILE"
         "$EVS_ABS" "$INPUT_ABS" > "$CURRENT_EV_FILE"
         TARGET_EV=$(read_single_eigenvalue "$TARGET_EV_FILE" "target")
         CURRENT_EV=$(read_single_eigenvalue "$CURRENT_EV_FILE" "current")
 
-        # Reuse the candidate-gate calculation to obtain the round's current
-        # log-distance and its absolute 0.2*evb threshold.
-        EVC_REFERENCE=$(evc_eigenvalue_gate \
-            "$TARGET_EV" "$CURRENT_EV" "$CURRENT_EV" "$evb")
-        IFS='|' read -r EVC_REFERENCE_STATUS EVC_REFERENCE_AFTER_DISTANCE \
-            CURRENT_EV_DISTANCE EVC_DISTANCE_LIMIT EVC_REFERENCE_REASON \
-            <<< "$EVC_REFERENCE"
+        # Run the gate once on the current graph only to validate the round's
+        # eigenvalues and evb (it exits on non-finite or nonpositive input).
+        evc_eigenvalue_gate \
+            "$TARGET_EV" "$CURRENT_EV" "$CURRENT_EV" "$evb" > /dev/null
 
         local -a EVC_LABELS=() EVC_TOOLS=() EVC_AMOUNTS=()
         local EVC_ID
@@ -1344,9 +1338,9 @@ run_round() {
             EVC_TOOLS+=("evc$EVC_ID" "evc$EVC_ID")
             EVC_AMOUNTS+=("$OUTPEV_SMALL_SAMPLES" "$OUTPEV_LARGE_SAMPLES")
         done
-        local -a EVC_PIDS=()
+        local EVC_RUNNING=0
         local EVC_FAILED=0
-        local IDX LABEL TOOL AMOUNT PID
+        local IDX LABEL TOOL AMOUNT
 
         for IDX in "${!EVC_LABELS[@]}"; do
             LABEL="${EVC_LABELS[$IDX]}"
@@ -1402,21 +1396,10 @@ run_round() {
                     > "$EVC_DIR/$LABEL.result.tmp"
                 mv "$EVC_DIR/$LABEL.result.tmp" "$EVC_DIR/$LABEL.result"
             ) &
-            EVC_PIDS+=("$!")
-
-            if (( ${#EVC_PIDS[@]} >= MAX_JOBS )); then
-                if ! wait "${EVC_PIDS[0]}"; then
-                    EVC_FAILED=1
-                fi
-                EVC_PIDS=("${EVC_PIDS[@]:1}")
-            fi
+            EVC_RUNNING=$((EVC_RUNNING + 1))
+            pool_wait_slot EVC_RUNNING EVC_FAILED "$MAX_JOBS"
         done
-
-        for PID in "${EVC_PIDS[@]}"; do
-            if ! wait "$PID"; then
-                EVC_FAILED=1
-            fi
-        done
+        pool_wait_all EVC_RUNNING EVC_FAILED
 
         if (( EVC_FAILED )); then
             echo "At least one parallel EVC evaluation failed." >&2
@@ -1545,7 +1528,7 @@ run_round() {
             exit 1
         fi
 
-        local -a TOP_PIDS=()
+        local TOP_RUNNING=0
         local TOP_FAILED=0
         local RANK LINE
         local sorted_score sorted_VAL sorted_VAL2 sorted_MAG sorted_MAG2
@@ -1639,21 +1622,10 @@ run_round() {
                 mv "$TOP_DIR/result_$(printf '%02d' "$RANK").tmp" \
                    "$TOP_DIR/result_$(printf '%02d' "$RANK").txt"
             ) &
-            TOP_PIDS+=("$!")
-
-            if (( ${#TOP_PIDS[@]} >= MAX_JOBS )); then
-                if ! wait "${TOP_PIDS[0]}"; then
-                    TOP_FAILED=1
-                fi
-                TOP_PIDS=("${TOP_PIDS[@]:1}")
-            fi
+            TOP_RUNNING=$((TOP_RUNNING + 1))
+            pool_wait_slot TOP_RUNNING TOP_FAILED "$MAX_JOBS"
         done
-
-        for PID in "${TOP_PIDS[@]}"; do
-            if ! wait "$PID"; then
-                TOP_FAILED=1
-            fi
-        done
+        pool_wait_all TOP_RUNNING TOP_FAILED
 
         if (( TOP_FAILED )); then
             echo "At least one parallel top-pair evaluation failed." >&2
@@ -1666,7 +1638,7 @@ run_round() {
         local BEST_MAG2=""
         local BEST_SCORE=""
         local BEST_GRAPH=""
-        local GOT_SCORE EXPECTED_SCORE RESULT_FILE CANDIDATE_GRAPH
+        local GOT_SCORE RESULT_FILE CANDIDATE_GRAPH
 
         # Consume results by original rank, preserving the serial tie-breaking.
         for ((RANK=1; RANK<=${#TOP_LINES[@]}; RANK++)); do
@@ -1676,7 +1648,7 @@ run_round() {
             fi
 
             IFS='|' read -r GOT_SCORE sorted_VAL sorted_VAL2 sorted_MAG sorted_MAG2 \
-                EXPECTED_SCORE _ CANDIDATE_GRAPH < "$RESULT_FILE"
+                _ _ CANDIDATE_GRAPH < "$RESULT_FILE"
 
             if [ ! -s "$CANDIDATE_GRAPH" ]; then
                 echo "Saved graph for rank $RANK is missing or empty: $CANDIDATE_GRAPH" >&2
@@ -1819,7 +1791,7 @@ generate_outinp() {
                 return 1
         fi
 
-        local -a PIDS=()
+        local RUNNING=0
         local FAILED=0
         local VAL
 
@@ -1842,7 +1814,6 @@ generate_outinp() {
                         local OUT_INP="outinp_val_${VAL}.txt"
                         local SCALE TESTED_SCALE1 TESTED_SCALE2
 
-#set -x
                         SCALE=30000
                         apply_exp "$INS_ABS" "$SCALE" "$VAL" "$BASE_SYNTH1" \
                             TESTED_SCALE1
@@ -1877,22 +1848,10 @@ generate_outinp() {
                         # mv is atomic on the same filesystem, so run_round never sees a half-written file.
                         mv "$OUT_INP" "$ROOT_DIR/outinp_val_${VAL}.txt"
                 ) &
-                PIDS+=("$!")
-
-                if (( ${#PIDS[@]} >= MAX_JOBS )); then
-                        if ! wait "${PIDS[0]}"; then
-                                FAILED=1
-                        fi
-                        PIDS=("${PIDS[@]:1}")
-                fi
+                RUNNING=$((RUNNING + 1))
+                pool_wait_slot RUNNING FAILED "$MAX_JOBS"
         done
-
-        local PID
-        for PID in "${PIDS[@]}"; do
-                if ! wait "$PID"; then
-                        FAILED=1
-                fi
-        done
+        pool_wait_all RUNNING FAILED
 
         if (( FAILED )); then
                 echo "At least one parallel generate_outinp job failed." >&2

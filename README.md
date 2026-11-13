@@ -78,11 +78,11 @@ ways:
    61–95 (25 and 26 are never implemented, so they are always skipped).
 2. EVC tools (1–3) to skip, or a single `0` to skip none.
 
-Both pipelines and the `bxk4f` tools read it. Each run snapshots it at start.
+All three pipelines and the `bxk4f` tools read it. Each run snapshots it at start.
 
 ### Runtime helper: `pipeline_runtime.sh`
 
-Both scripts source `pipeline_runtime.sh`, which:
+All three scripts source `pipeline_runtime.sh`, which:
 
 - checks that every tool is built;
 - creates a private run directory under `$TMPDIR` (default `/tmp`) and runs
@@ -94,7 +94,7 @@ Both scripts source `pipeline_runtime.sh`, which:
 
 ### Job pool: `job_pool.sh`
 
-Both scripts also source `job_pool.sh`. It sets the thread budget (see below)
+All three scripts also source `job_pool.sh`. It sets the thread budget (see below)
 and provides the background-job pool. As soon as any job finishes, the next
 one starts (`wait -n`). Results are always read back by label or rank, so
 scheduling never changes the output.
@@ -104,7 +104,7 @@ scheduling never changes the output.
 | Variable | Default | Effect |
 |---|---|---|
 | `THREAD_BUDGET` | 8 | Upper bound on threads running at once. It sets the defaults below. |
-| `PARALLEL_JOBS` | `THREAD_BUDGET` | Parallel workers for probe generation (`generate_outinp`). |
+| `PARALLEL_JOBS` | `THREAD_BUDGET` (1 in rplld) | Parallel workers for probe generation (`generate_outinp`). rplld defaults to 1 because each expfy holds a large graph matrix. |
 | `ROUND_JOBS` | `PARALLEL_JOBS` | Parallel workers inside a round (EVC candidates, top pairs). |
 | `ORCA_THREADS` | budget (1 in standalone orca) | Threads for orca's k=5 equation stage (max 8). Inside a pool of N workers each orca gets budget/N. |
 | `BXK_THREADS` | budget (1 in standalone bxk4f) | Threads for the bxk4f pair search (max 8). |

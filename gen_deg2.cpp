@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -499,7 +500,13 @@ int main(int argc, char* argv[]) {
                 else swaps = value;
             } else throw std::runtime_error("unknown option '" + option + "'");
         }
-        if (!seeded) seed = random_seed();
+        // GEN_DEG_SEED (tests only) stands in for --seed so whole pipeline
+        // runs can be reproduced; neither set keeps the random seed.
+        if (!seeded) {
+            const char* env_seed = std::getenv("GEN_DEG_SEED");
+            if (env_seed && *env_seed) seed = integer(env_seed, "GEN_DEG_SEED");
+            else seed = random_seed();
+        }
         check_distinct_paths(input, output);
         const auto start = Clock::now();
         std::vector<Node> degrees = read_degrees(input, mode);
