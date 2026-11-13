@@ -103,11 +103,11 @@ scheduling never changes the output.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `THREAD_BUDGET` | 4 | Upper bound on threads running at once. It sets the defaults below. |
+| `THREAD_BUDGET` | 8 | Upper bound on threads running at once. It sets the defaults below. |
 | `PARALLEL_JOBS` | `THREAD_BUDGET` | Parallel workers for probe generation (`generate_outinp`). |
 | `ROUND_JOBS` | `PARALLEL_JOBS` | Parallel workers inside a round (EVC candidates, top pairs). |
-| `ORCA_THREADS` | budget (1 in standalone orca) | Threads for orca's k=5 equation stage (max 4). Inside a pool of N workers each orca gets budget/N. |
-| `BXK_THREADS` | budget (1 in standalone bxk4f) | Threads for the bxk4f pair search (max 4). |
+| `ORCA_THREADS` | budget (1 in standalone orca) | Threads for orca's k=5 equation stage (max 8). Inside a pool of N workers each orca gets budget/N. |
+| `BXK_THREADS` | budget (1 in standalone bxk4f) | Threads for the bxk4f pair search (max 8). |
 | `EXPFY_SEED` | clock + random_device | Fixes expfy's RNG for reproducible runs. |
 | `EXPFY_BIN` | `./expfy` | expfy binary to use (for example a build of `expfy_rev.cpp`). |
 | `TMPDIR` | `/tmp` | Where the private run directory is created. |
@@ -116,6 +116,22 @@ scheduling never changes the output.
 
 Thread counts never change results. orca and bxk4f produce byte-identical
 output for any thread count.
+
+The table below shows wall time against `THREAD_BUDGET`. These are single
+runs with fixed seeds on a 24-thread i7-13700HX, and each output graph matched
+the run at budget 4.
+
+| Run | 4 | 8 | 12 | 16 | 20 |
+|---|---|---|---|---|---|
+| rpll k=4, 2000 nodes, 3/1/2 | 34 s | 22 s | 22 s | 22 s | 17 s |
+| rpll k=5, 600 nodes, 2/0/1 | 19 s | 12 s | 10 s | 12 s | 8 s |
+| rpllb k=4, 600 nodes, 2/1/1 | 41 s | 27 s | 22 s | 22 s | 21 s |
+
+- Going from 4 to 8 threads is a clear gain, so 8 is the default.
+- Above 8, only the parallel workers keep scaling, and the timings are
+  noisy. If the machine has spare cores, try `THREAD_BUDGET=16`.
+- orca and bxk4f stop at 8 threads each, because more threads did not make
+  them faster.
 
 ## Pipeline overview
 

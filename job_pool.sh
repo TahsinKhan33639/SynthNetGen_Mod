@@ -2,12 +2,12 @@
 
 # Shared by both pipelines: thread budget and the background-job pool.
 #
-# At most THREAD_BUDGET (default 4) threads run at once. Serial steps let
+# At most THREAD_BUDGET (default 8) threads run at once. Serial steps let
 # orca (ORCA_THREADS) and the bxk4f pair search (BXK_THREADS) use the whole
 # budget; inside a pool of N parallel workers each orca gets budget/N.
 # Thread counts never change results: both tools are byte-identical for any
 # thread count.
-THREAD_BUDGET="${THREAD_BUDGET:-4}"
+THREAD_BUDGET="${THREAD_BUDGET:-8}"
 export ORCA_THREADS="${ORCA_THREADS:-$THREAD_BUDGET}"
 export BXK_THREADS="${BXK_THREADS:-$THREAD_BUDGET}"
 

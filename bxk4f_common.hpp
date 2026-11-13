@@ -315,11 +315,13 @@ inline string scale_text(double scale) {
 
 inline bool text_is_zero(const string& text) { return text == "0" || text == "-0"; }
 
-// BXK_THREADS (default 1, capped at 4) splits the pair searches across
+// BXK_THREADS (default 1, capped at 8) splits the pair searches across
 // threads. Pairs are independent, each search stays serial (so its strict
 // first-minimum tie-break is unchanged) and results print in (i, j) order,
 // so the output is byte-identical for any thread count.
-constexpr int MAX_THREADS = 4;
+// More threads were slower on a 24-thread i7-13700HX: per-thread table
+// copies and startup outweigh the work once each thread has few pairs.
+constexpr int MAX_THREADS = 8;
 
 inline int thread_count(size_t work_items) {
     const char* text = getenv("BXK_THREADS");

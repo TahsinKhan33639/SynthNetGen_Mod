@@ -151,12 +151,13 @@ bool (*adjacent)(int,int);
 
 int64 **orbit; // orbit[x][o] - how many times does node x participate in orbit o
 
-// ORCA_THREADS (default 1, capped at 4) threads the per-node equation stage.
+// ORCA_THREADS (default 1, capped at 8) threads the per-node equation stage.
+// Beyond 8 the serial stage 1 dominates and there is no further gain.
 // Without -fopenmp the pragmas are ignored and orca runs serially.
 int orca_threads() {
 	const char *text = getenv("ORCA_THREADS");
 	int threads = (text && *text) ? atoi(text) : 1;
-	return threads < 1 ? 1 : (threads > 4 ? 4 : threads);
+	return threads < 1 ? 1 : (threads > 8 ? 8 : threads);
 }
 
 
