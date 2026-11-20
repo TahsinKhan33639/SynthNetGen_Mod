@@ -769,8 +769,27 @@ declare -a rare_graphlet
 
 # Limit simultaneous transformation probes and round candidates independently.
 # For example: PARALLEL_JOBS=4 ROUND_JOBS=2 ./rplld.sh ...
-# Each expfy process has its own large graph matrix. Default to one worker.
-PARALLEL_JOBS="${PARALLEL_JOBS:-1}"
+# Each expfy process holds an n x n adjacency bit matrix: n^2/8 bytes, about
+# 58 MB at 20k nodes and 2.8 GB at 150k. By default run as many workers as fit
+# in half of the available memory, between 1 and THREAD_BUDGET. Scheduling
+# never changes results, so this only affects speed.
+memory_limited_jobs() {
+    local AVAILABLE_KB PER_JOB_KB JOBS
+    AVAILABLE_KB=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
+    if ! [[ "$AVAILABLE_KB" =~ ^[0-9]+$ ]]; then
+        echo 1
+        return
+    fi
+    PER_JOB_KB=$(( NODE_COUNT * NODE_COUNT / 8 / 1024 + 65536 ))
+    JOBS=$(( AVAILABLE_KB / 2 / PER_JOB_KB ))
+    (( JOBS > THREAD_BUDGET )) && JOBS=$THREAD_BUDGET
+    (( JOBS < 1 )) && JOBS=1
+    echo "$JOBS"
+}
+if [[ -z "${PARALLEL_JOBS:-}" ]]; then
+    PARALLEL_JOBS=$(memory_limited_jobs)
+    echo "rplld: $PARALLEL_JOBS parallel workers for $NODE_COUNT nodes (set PARALLEL_JOBS to override)." >&2
+fi
 ROUND_JOBS="${ROUND_JOBS:-$PARALLEL_JOBS}"
 
 declare -a ec

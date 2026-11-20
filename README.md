@@ -104,7 +104,7 @@ scheduling never changes the output.
 | Variable | Default | Effect |
 |---|---|---|
 | `THREAD_BUDGET` | 8 | Upper bound on threads running at once. It sets the defaults below. |
-| `PARALLEL_JOBS` | `THREAD_BUDGET` (1 in rplld) | Parallel workers for probe generation (`generate_outinp`). rplld defaults to 1 because each expfy holds a large graph matrix. |
+| `PARALLEL_JOBS` | `THREAD_BUDGET` (rplld: what fits in memory) | Parallel workers for probe generation (`generate_outinp`). rplld runs as many as fit in half the free memory, since each expfy holds an n²/8-byte matrix (2.8 GB at 150k nodes). |
 | `ROUND_JOBS` | `PARALLEL_JOBS` | Parallel workers inside a round (EVC candidates, top pairs). |
 | `ORCA_THREADS` | budget (1 in standalone orca) | Threads for orca's k=5 equation stage (max 8). Inside a pool of N workers each orca gets budget/N. |
 | `BXK_THREADS` | budget (1 in standalone bxk4f) | Threads for the bxk4f pair search (max 8). |
