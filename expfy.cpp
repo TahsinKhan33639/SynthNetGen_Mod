@@ -1699,6 +1699,11 @@ void inverse_dump_roles(ostream& out,const InverseSpec& s,bool source_space) {
 
 class Sampler {
 public:
+    // inverse_cache_ points into this object's own inverse_states_, so a copy
+    // would alias the original's states.
+    Sampler(const Sampler&) = delete;
+    Sampler& operator=(const Sampler&) = delete;
+
     Sampler(Graph& graph,
             vector<int> target_degree,
             double degree_log_bound,
@@ -1852,6 +1857,24 @@ public:
 private:
     // Independent learner/cutoff per requested inverse; mode 73 remains intact.
     map<int,InverseState> inverse_states_;
+    // std::map element addresses are stable, so the (at most two) modes looked
+    // up on every sampling attempt are cached instead of re-searching the map.
+    mutable array<pair<int,InverseState*>,2> inverse_cache_{};
+    InverseState* find_inverse_state(int mode) const {
+        for (const auto& entry : inverse_cache_)
+            if (entry.second && entry.first == mode) return entry.second;
+        const auto it = inverse_states_.find(mode);
+        if (it == inverse_states_.end()) return nullptr;
+        InverseState* state = const_cast<InverseState*>(&it->second);
+        for (auto& entry : inverse_cache_)
+            if (!entry.second) { entry = {mode, state}; break; }
+        return state;
+    }
+    InverseState& inverse_state_at(int mode) {
+        InverseState* state = find_inverse_state(mode);
+        if (!state) throw out_of_range("inverse state not prepared");
+        return *state;
+    }
     static constexpr bool INVERSE_SOURCE_SPACE = true;
 
     bool apply_inverse_operations(const InverseOperations& o,bool commit,
@@ -2013,7 +2036,7 @@ private:
     }
 
     void apply_learned_inverse(int mode,const array<int,5>& nodes,const Sub4& sub) {
-        auto& state=inverse_states_.at(mode);if(!state.enabled)return;
+        auto& state=inverse_state_at(mode);if(!state.enabled)return;
         const auto& spec=inverse_spec(mode);const auto& match=spec.target_matches[inverse_mask(sub)];
         if(!match.valid){++state.structure_reject;return;}
         ++state.candidates;
@@ -2442,8 +2465,8 @@ private:
         const int mode = slot == 0 ? mode1_ : mode2_;
         if (mode == 73 && prepared73_ && !enabled73_) return false;
         if (is_new_inverse(mode)) {
-            const auto it = inverse_states_.find(mode);
-            if (it != inverse_states_.end() && it->second.prepared && !it->second.enabled) return false;
+            const InverseState* state = find_inverse_state(mode);
+            if (state && state->prepared && !state->enabled) return false;
         }
         return slot == 0 ? done1_ < requested1_ : done2_ < requested2_;
     }
@@ -3088,7 +3111,7 @@ private:
 
     void sample_one(int mode) {
         if (is_new_inverse(mode)) {
-            auto& state = inverse_states_.at(mode);
+            auto& state = inverse_state_at(mode);
             if (!state.enabled) return;
             ++state.attempts;
         }
@@ -3730,7 +3753,6 @@ private:
 
     void apply_from_claw(
         int mode, const array<int, 5>& nodes, const Sub4& sub) {
-	    static ofstream moddeg("moddeg");
         array<int, 3> leaves{};
         int leaf_count = 0;
         int center = -1;
@@ -3766,15 +3788,12 @@ private:
                     {EdgeAction::Remove, z, v},
                 });
                 break;
-            case 20:{
-	                bool ididityay = try_operation({
-	                    {EdgeAction::Add, v, w},
-	                    {EdgeAction::Remove, z, w},
-	                });
-					if (ididityay) moddeg << graph_.degree[u] << ' ' << graph_.degree[z] << ' '
-	                       << graph_.degree[v] << ' ' << graph_.degree[w] << '\n';
-	            }
-				break;
+            case 20:
+                try_operation({
+                    {EdgeAction::Add, v, w},
+                    {EdgeAction::Remove, z, w},
+                });
+                break;
             case 30:
                 try_operation({
                     {EdgeAction::Add, u, v},

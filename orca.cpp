@@ -16,8 +16,12 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>. 
 */
 
-/* g++ -O2 -std=c++11 -o orca orca.cpp or use g++ -O2 -std=c++0x -o orca orca.cpp */
+/* Build with build.sh, or: g++ -std=c++17 -O3 -fopenmp -o orca orca.cpp
+   Without -fopenmp it still works, but ORCA_THREADS has no effect.
+   Modified for SynthNetGen_Mod (see git history): exit status on bad input,
+   OpenMP stage 3 for k=5, flat hash tables for k=5 (n must be < 2^21). */
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +30,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <iostream>
 #include <fstream>
 #include <set>
-#include <unordered_map>
+#include <vector>
 #include <algorithm>
 using namespace std;
 
@@ -45,11 +49,11 @@ bool operator<(const PAIR &x, const PAIR &y) {
 bool operator==(const PAIR &x, const PAIR &y) {
 	return x.a==y.a && x.b==y.b;
 }
-struct hash_PAIR {
-	size_t operator()(const PAIR &x) const {
-		return (x.a<<8) ^ (x.b<<0);
-	}
-};
+static inline size_t mix64(uint64_t z) {
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return (size_t)(z ^ (z >> 31));
+}
 
 struct TRIPLE {
 	int a, b, c;
@@ -69,19 +73,69 @@ bool operator<(const TRIPLE &x, const TRIPLE &y) {
 bool operator==(const TRIPLE &x, const TRIPLE &y) {
 	return x.a==y.a && x.b==y.b && x.c==y.c;
 }
-struct hash_TRIPLE {
-	size_t operator()(const TRIPLE &x) const {
-		return (x.a<<16) ^ (x.b<<8) ^ (x.c<<0);
+
+// Open-addressing counter keyed by a packed 64-bit id: linear probing,
+// power-of-two capacity, load factor <= 1/2. count5 does tens of millions of
+// increments (stage 1) and lookups (stage 3) on these; this replaces
+// unordered_map's node-per-entry layout. It stores the same integer counts,
+// so orbit output is unchanged. get() is read-only and safe to call from
+// several threads once stage 1 has finished.
+const uint64_t EMPTY = ~0ULL; // never a valid packed key
+
+struct CountTable {
+	vector<uint64_t> keys;
+	vector<int> vals;
+	size_t mask = 0, used = 0;
+
+	CountTable() { rehash(1u << 16); }
+
+	void rehash(size_t capacity) {
+		vector<uint64_t> new_keys(capacity, EMPTY);
+		vector<int> new_vals(capacity, 0);
+		const size_t new_mask = capacity - 1;
+		for (size_t i = 0; i < keys.size(); i++) {
+			if (keys[i] == EMPTY) continue;
+			size_t j = mix64(keys[i]) & new_mask;
+			while (new_keys[j] != EMPTY) j = (j + 1) & new_mask;
+			new_keys[j] = keys[i];
+			new_vals[j] = vals[i];
+		}
+		keys.swap(new_keys);
+		vals.swap(new_vals);
+		mask = new_mask;
+	}
+
+	int& at(uint64_t key) {
+		if ((used + 1) * 2 > keys.size()) rehash(keys.size() * 2);
+		size_t i = mix64(key) & mask;
+		while (keys[i] != key) {
+			if (keys[i] == EMPTY) { keys[i] = key; vals[i] = 0; used++; break; }
+			i = (i + 1) & mask;
+		}
+		return vals[i];
+	}
+
+	int get(uint64_t key) const {
+		for (size_t i = mix64(key) & mask; ; i = (i + 1) & mask) {
+			if (keys[i] == key) return vals[i];
+			if (keys[i] == EMPTY) return 0;
+		}
 	}
 };
 
-unordered_map<PAIR, int, hash_PAIR> common2;
-unordered_map<TRIPLE, int, hash_TRIPLE> common3;
-unordered_map<PAIR, int, hash_PAIR>::iterator common2_it;
-unordered_map<TRIPLE, int, hash_TRIPLE>::iterator common3_it;
+static inline uint64_t pair_key(const PAIR &p) {
+	return ((uint64_t)(uint32_t)p.a << 32) | (uint32_t)p.b;
+}
+// Three 21-bit ids; count5 checks n < 2^21 before using it.
+static inline uint64_t triple_key(const TRIPLE &t) {
+	return ((uint64_t)t.a << 42) | ((uint64_t)t.b << 21) | (uint64_t)t.c;
+}
 
-#define common3_get(x) (((common3_it=common3.find(x))!=common3.end())?(common3_it->second):0)
-#define common2_get(x) (((common2_it=common2.find(x))!=common2.end())?(common2_it->second):0)
+CountTable common2;
+CountTable common3;
+
+#define common3_get(x) (common3.get(triple_key(x)))
+#define common2_get(x) (common2.get(pair_key(x)))
 
 int n,m; // n = number of nodes, m = number of edges
 int *deg; // degrees of individual nodes
@@ -90,12 +144,21 @@ PAIR *edges; // list of edges
 int **adj; // adj[x] - adjacency list of node x
 PII **inc; // inc[x] - incidence list of node x: (y, edge id)
 bool adjacent_list(int x, int y) { return binary_search(adj[x],adj[x]+deg[x],y); }
-int *adj_matrix; // compressed adjacency matrix
-const int adj_chunk = 8*sizeof(int);
-bool adjacent_matrix(int x, int y) { return adj_matrix[(x*n+y)/adj_chunk]&(1<<((x*n+y)%adj_chunk)); }
+unsigned *adj_matrix; // compressed adjacency matrix
+const int adj_chunk = 8*sizeof(unsigned);
+bool adjacent_matrix(int x, int y) { return adj_matrix[(x*n+y)/adj_chunk]&(1u<<((x*n+y)%adj_chunk)); }
 bool (*adjacent)(int,int);
 
 int64 **orbit; // orbit[x][o] - how many times does node x participate in orbit o
+
+// ORCA_THREADS (default 1, capped at 8) threads the per-node equation stage.
+// Beyond 8 the serial stage 1 dominates and there is no further gain.
+// Without -fopenmp the pragmas are ignored and orca runs serially.
+int orca_threads() {
+	const char *text = getenv("ORCA_THREADS");
+	int threads = (text && *text) ? atoi(text) : 1;
+	return threads < 1 ? 1 : (threads > 8 ? 8 : threads);
+}
 
 
 /** count graphlets on max 4 nodes */
@@ -277,13 +340,13 @@ void count5() {
 			for (int n2=n1+1;n2<deg[x];n2++) {
 				int b=adj[x][n2];
 				PAIR ab=PAIR(a,b);
-				common2[ab]++;
+				common2.at(pair_key(ab))++;
 				for (int n3=n2+1;n3<deg[x];n3++) {
 					int c=adj[x][n3];
 					int st = adjacent(a,b)+adjacent(a,c)+adjacent(b,c);
 					if (st<2) continue;
 					TRIPLE abc=TRIPLE(a,b,c);
-					common3[abc]++;
+					common3.at(triple_key(abc))++;
 				}
 			}
 		}
@@ -351,20 +414,29 @@ void count5() {
 	printf("%.2f sec\n", (double)(endTime-startTime)/CLOCKS_PER_SEC);
 	startTime = endTime;
 
+	// set up a system of equations relating orbit counts
+	printf("stage 3 - building systems of equations\n");
+	frac_prev=-1;
+	// Each node's equations read shared, already-final data (adjacency, tri,
+	// C5, common2/common3) and write only orbit[x], with integer arithmetic,
+	// so splitting nodes across ORCA_THREADS threads gives identical output.
+	// Scratch arrays are per thread; common*_get only reads the tables.
+	const int threads = orca_threads();
+	#pragma omp parallel num_threads(threads)
+	{
 	int *common_x = (int*)calloc(n,sizeof(int));
 	int *common_x_list = (int*)malloc(n*sizeof(int)), ncx=0;
 	int *common_a = (int*)calloc(n,sizeof(int));
 	int *common_a_list = (int*)malloc(n*sizeof(int)), nca=0;
-
-	// set up a system of equations relating orbit counts
-	printf("stage 3 - building systems of equations\n");
-	frac_prev=-1;
+	#pragma omp for schedule(dynamic,64)
 	for (int x=0;x<n;x++) {
-		frac = 100LL*x/n;
-		if (frac!=frac_prev) {
-			printf("%d%%\r",frac);
-			fflush(stdout);
-			frac_prev=frac;
+		if (threads == 1) {
+			frac = 100LL*x/n;
+			if (frac!=frac_prev) {
+				printf("%d%%\r",frac);
+				fflush(stdout);
+				frac_prev=frac;
+			}
 		}
 
 		for (int i=0;i<ncx;i++) common_x[common_x_list[i]]=0;
@@ -460,7 +532,7 @@ void count5() {
 
 			// x = orbit-12 (diamond)
 			for (int nx2=nx1+1;nx2<deg[x];nx2++) {
-				int b=inc[x][nx2].first, xb=inc[x][nx2].second;
+				int b=inc[x][nx2].first;
 				if (!adjacent(a,b)) continue;
 				for (int na=0;na<deg[a];na++) {
 					int c=inc[a][na].first, ac=inc[a][na].second;
@@ -497,7 +569,7 @@ void count5() {
 
 			// x = orbit-11 (paw)
 			for (int nx2=nx1+1;nx2<deg[x];nx2++) {
-				int b=inc[x][nx2].first, xb=inc[x][nx2].second;
+				int b=inc[x][nx2].first;
 				if (!adjacent(a,b)) continue;
 				for (int nx3=0;nx3<deg[x];nx3++) {
 					int c=inc[x][nx3].first, xc=inc[x][nx3].second;
@@ -512,7 +584,7 @@ void count5() {
 
 			// x = orbit-10 (paw)
 			for (int nx2=0;nx2<deg[x];nx2++) {
-				int b=inc[x][nx2].first, xb=inc[x][nx2].second;
+				int b=inc[x][nx2].first;
 				if (!adjacent(a,b)) continue;
 				for (int nb=0;nb<deg[b];nb++) {
 					int c=inc[b][nb].first, bc=inc[b][nb].second;
@@ -545,7 +617,7 @@ void count5() {
 
 			// x = orbit-4 (path)
 			for (int na=0;na<deg[a];na++) {
-				int b=inc[a][na].first, ab=inc[a][na].second;
+				int b=inc[a][na].first;
 				if (b==x || adjacent(x,b)) continue;
 				for (int nb=0;nb<deg[b];nb++) {
 					int c=inc[b][nb].first, bc=inc[b][nb].second;
@@ -562,10 +634,10 @@ void count5() {
 
 			// x = orbit-5 (path)
 			for (int nx2=0;nx2<deg[x];nx2++) {
-				int b=inc[x][nx2].first, xb=inc[x][nx2].second;
+				int b=inc[x][nx2].first;
 				if (b==a || adjacent(a,b)) continue;
 				for (int nb=0;nb<deg[b];nb++) {
-					int c=inc[b][nb].first, bc=inc[b][nb].second;
+					int c=inc[b][nb].first;
 					if (c==x || adjacent(a,c) || adjacent(x,c)) continue;
 					orbit[x][5]++;
 					f_17 += deg[a]-1;
@@ -574,10 +646,10 @@ void count5() {
 
 			// x = orbit-6 (claw)
 			for (int na1=0;na1<deg[a];na1++) {
-				int b=inc[a][na1].first, ab=inc[a][na1].second;
+				int b=inc[a][na1].first;
 				if (b==x || adjacent(x,b)) continue;
 				for (int na2=na1+1;na2<deg[a];na2++) {
-					int c=inc[a][na2].first, ac=inc[a][na2].second;
+					int c=inc[a][na2].first;
 					if (c==x || adjacent(x,c) || adjacent(b,c)) continue;
 					orbit[x][6]++;
 					f_22 += deg[a]-3;
@@ -588,10 +660,10 @@ void count5() {
 
 			// x = orbit-7 (claw)
 			for (int nx2=nx1+1;nx2<deg[x];nx2++) {
-				int b=inc[x][nx2].first, xb=inc[x][nx2].second;
+				int b=inc[x][nx2].first;
 				if (adjacent(a,b)) continue;
 				for (int nx3=nx2+1;nx3<deg[x];nx3++) {
-					int c=inc[x][nx3].first, xc=inc[x][nx3].second;
+					int c=inc[x][nx3].first;
 					if (adjacent(a,c) || adjacent(b,c)) continue;
 					orbit[x][7]++;
 					f_23 += deg[x]-3;
@@ -660,6 +732,8 @@ void count5() {
 		orbit[x][16] = (f_16-1*orbit[x][59]-2*orbit[x][52]-1*orbit[x][51]-2*orbit[x][46]-2*orbit[x][36]-2*orbit[x][34]-1*orbit[x][29]);
 		orbit[x][15] = (f_15-1*orbit[x][59]-2*orbit[x][52]-1*orbit[x][51]-2*orbit[x][45]-2*orbit[x][35]-2*orbit[x][34]-2*orbit[x][27]);
 	}
+	free(common_x); free(common_x_list); free(common_a); free(common_a_list);
+	} // omp parallel
 	endTime = clock();
 	printf("%.2f sec\n", (double)(endTime-startTime)/CLOCKS_PER_SEC);
 
@@ -694,13 +768,19 @@ int init(int argc, char *argv[]) {
 		return 0;
 	}
 	// read input graph
-	fin >> n >> m;
+	if (!(fin >> n >> m) || n < 0 || m < 0) {
+		cerr << "Missing or invalid 'n m' header in " << argv[2] << endl;
+		return 0;
+	}
 	int d_max=0;
 	edges = (PAIR*)malloc(m*sizeof(PAIR));
 	deg = (int*)calloc(n,sizeof(int));
 	for (int i=0;i<m;i++) {
 		int a,b;
-		fin >> a >> b;
+		if (!(fin >> a >> b)) {
+			cerr << "Expected " << m << " edges but the input ended after " << i << "." << endl;
+			return 0;
+		}
 		if (!(0<=a && a<n) || !(0<=b && b<n)) {
 			cerr << "Node ids should be between 0 and n-1." << endl;
 			return 0;
@@ -724,11 +804,11 @@ int init(int argc, char *argv[]) {
 	// set up adjacency matrix if it's smaller than 100MB
 	if ((int64)n*n < 100LL*1024*1024*8) {
 		adjacent = adjacent_matrix;
-		adj_matrix = (int*)calloc((n*n)/adj_chunk+1,sizeof(int));
+		adj_matrix = (unsigned*)calloc((n*n)/adj_chunk+1,sizeof(unsigned));
 		for (int i=0;i<m;i++) {
 			int a=edges[i].a, b=edges[i].b;
-			adj_matrix[(a*n+b)/adj_chunk]|=(1<<((a*n+b)%adj_chunk));
-			adj_matrix[(b*n+a)/adj_chunk]|=(1<<((b*n+a)%adj_chunk));
+			adj_matrix[(a*n+b)/adj_chunk]|=(1u<<((a*n+b)%adj_chunk));
+			adj_matrix[(b*n+a)/adj_chunk]|=(1u<<((b*n+a)%adj_chunk));
 		}
 	} else {
 		adjacent = adjacent_list;
@@ -762,7 +842,7 @@ void writeResults(int g=5) {
 			if (j!=0) fout << " ";
 			fout << orbit[i][j];
 		}
-		fout << endl;
+		fout << '\n';
 	}
 	fout.close();
 }
@@ -770,7 +850,11 @@ void writeResults(int g=5) {
 int main(int argc, char *argv[]) {
 	if (!init(argc, argv)) {
 		cerr << "Stopping!" << endl;
-		return 0;
+		return 1;
+	}
+	if (GS==5 && n >= (1<<21)) {
+		cerr << "count5 packs node ids into 21 bits; n must be below 2097152." << endl;
+		return 1;
 	}
 	if (GS==4) count4();
 	if (GS==5) count5();

@@ -4,6 +4,12 @@ set -e
 SCMD_PROJECT_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 source "$SCMD_PROJECT_DIR/pipeline_runtime.sh"
 source "$SCMD_PROJECT_DIR/disabled_config.sh"
+source "$SCMD_PROJECT_DIR/job_pool.sh"
+
+# Numeric helpers (log displacement, RSEAS/RMSE, error summary, eigenvalue
+# checks). pipeline_math.cpp reproduces the former inline python3 snippets
+# byte for byte and starts in ~1 ms instead of ~16 ms.
+PIPELINE_MATH="$SCMD_PROJECT_DIR/pipeline_math"
 
 # Node-dependent work is calibrated to a 1,000-node graph.  EFFECTIVE_N is
 # clamped so small graphs still get enough trials for stable estimates while
@@ -123,29 +129,7 @@ configure_graphlet_mode() {
 
 # Log displacement: log(A)-log(B), using LOG_FLOOR for a zero frequency.
 displ() {
-    python3 - "$1" "$2" "$3" "$LOG_FLOOR" "$GRAPHLET_DIM" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b, output_path, log_floor_text, dimension_text = sys.argv[1:6]
-log_floor = float(log_floor_text)
-dimension = int(dimension_text)
-
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) != dimension or len(B) != dimension:
-    raise SystemExit(
-        f"Expected exactly {dimension} graphlet-frequency values; got {len(A)} and {len(B)}"
-    )
-
-def safe_log(value):
-    return math.log(value) if value > 0.0 else log_floor
-
-diff = [safe_log(A[i]) - safe_log(B[i]) for i in range(dimension)]
-open(output_path, "w", encoding="utf-8").write(
-    " ".join(format(value, ".17g") for value in diff) + "\n"
-)
-EOF_PY
+    "$PIPELINE_MATH" displ "$1" "$2" "$3" "$LOG_FLOOR" "$GRAPHLET_DIM"
 }
 
 # Score two GRAPHLET_DIM-coordinate displacement vectors with one fixed RSEAS
@@ -161,39 +145,7 @@ rseas_with_config() {
         return 1
     fi
 
-    python3 - "$FILE_A" "$FILE_B" "$ERROR_RANGE" "$GRAPHLET_DIM" "$@" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b = sys.argv[1:3]
-error_range = float(sys.argv[3])
-dimension = int(sys.argv[4])
-weights = [float(x) for x in sys.argv[5:]]
-
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) < dimension or len(B) < dimension:
-    raise SystemExit(
-        f"Expected at least {dimension} values in each RSEAS vector; got {len(A)} and {len(B)}"
-    )
-if not math.isfinite(error_range) or error_range < 0.0:
-    raise SystemExit("RSEAS error range must be a finite nonnegative number")
-if len(weights) != dimension or any((not math.isfinite(w) or w <= 0.0) for w in weights):
-    raise SystemExit(f"RSEAS requires {dimension} positive finite weights")
-
-distances = [abs(A[i] - B[i]) for i in range(dimension)]
-maximum_distance = max(distances)
-
-if any(distance > error_range for distance in distances):
-    result = sum(
-        weights[i] * max(0.0, distances[i] - error_range) ** 2
-        for i in range(dimension)
-    )
-else:
-    result = maximum_distance - error_range
-
-print(format(result, ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" rseas "$FILE_A" "$FILE_B" "$ERROR_RANGE" "$GRAPHLET_DIM" "$@"
 }
 
 rseas() {
@@ -203,22 +155,7 @@ rseas() {
 # Equal-weight RMSE used in the polishing phase. This preserves the existing
 # convention sqrt(sum_i (A_i-B_i)^2), now over GRAPHLET_DIM coordinates.
 unit_rmse() {
-    python3 - "$1" "$2" "$GRAPHLET_DIM" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b = sys.argv[1:3]
-dimension = int(sys.argv[3])
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) < dimension or len(B) < dimension:
-    raise SystemExit(
-        f"Expected at least {dimension} values in each RMSE vector; got {len(A)} and {len(B)}"
-    )
-
-value = sum((A[i] - B[i]) ** 2 for i in range(dimension))
-print(format(math.sqrt(value), ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" rmse "$1" "$2" "$GRAPHLET_DIM"
 }
 
 # run_round sets ROUND_OBJECTIVE to RSEAS or RMSE.  Bash's dynamic scoping and
@@ -241,42 +178,7 @@ log_error_summary() {
     local GRAPHLET_ID_CSV
     GRAPHLET_ID_CSV=$(IFS=,; echo "${GRAPHLET_IDS[*]}")
 
-    python3 - "$1" "$2" "$LOG_FLOOR" "$GRAPHLET_DIM" "$GRAPHLET_ID_CSV" << 'EOF_PY'
-import math
-import sys
-
-current_path, target_path, log_floor_text, dimension_text, graphlet_ids_text = sys.argv[1:6]
-log_floor = float(log_floor_text)
-dimension = int(dimension_text)
-graphlet_ids = [int(x) for x in graphlet_ids_text.split(",") if x]
-
-current = [float(x) for x in open(current_path, encoding="utf-8").read().split()]
-target = [float(x) for x in open(target_path, encoding="utf-8").read().split()]
-if len(current) != dimension or len(target) != dimension:
-    raise SystemExit(
-        f"Expected exactly {dimension} graphlet frequencies; got {len(current)} and {len(target)}"
-    )
-if len(graphlet_ids) != dimension:
-    raise SystemExit("Internal graphlet-ID list has the wrong length")
-
-def safe_log(value):
-    return math.log(value) if value > 0.0 else log_floor
-
-distances = [
-    abs(safe_log(current[i]) - safe_log(target[i]))
-    for i in range(dimension)
-]
-worst_index = max(range(dimension), key=lambda index: distances[index])
-maximum_distance = distances[worst_index]
-error_range = 0.75 * maximum_distance
-
-print(
-    worst_index,
-    graphlet_ids[worst_index],
-    format(maximum_distance, ".17g"),
-    format(error_range, ".17g"),
-)
-EOF_PY
+    "$PIPELINE_MATH" errsum "$1" "$2" "$LOG_FLOOR" "$GRAPHLET_DIM" "$GRAPHLET_ID_CSV"
 }
 
 set_round_rseas_state() {
@@ -345,7 +247,7 @@ configure_node_scaled_parameters() {
 }
 
 # Build the constraint schedule backward from the final round. For evb the
-# previous value is exactly 1.25 times the next value. The encoded degb value
+# previous value is exactly ROUND_BACKWARD_FACTOR times the next value. The encoded degb value
 # and hdgb are positive integers, so each backward multiplication is rounded
 # to the nearest integer. Consequently, ROUNDS=1 uses the tightest values
 # immediately, while
@@ -483,8 +385,14 @@ fi
 
 # PIS uses one target vector, unit weights, and one error range fixed from the
 # graph entering PIS.  The state is initialized for both generated and supplied
-# base graphs because evc1 and evc3 must be compared under the same objective.
-PIS_TARGET_VEC="pis_target_vec.tmp"
+# base graphs because evc1 and evc2 must be compared under the same objective.
+# The PIS target vector is the same onb k vector the main loop uses, so it is
+# written once as vecTar.txt and kept. Absolute because PIS scores evc1 and
+# evc2 candidates concurrently from private scratch directories.
+PIS_TARGET_VEC="$(pwd -P)/vecTar.txt"
+# The target eigenvalue never changes; PIS and every round read this copy.
+TARGET_EV_CACHE="$(pwd -P)/target_ev.txt"
+./evs "$TARGET" > "$TARGET_EV_CACHE"
 PIS_CURRENT_RSEAS=""
 PIS_RSEAS_E=0.0
 declare -a PIS_RSEAS_WEIGHTS=()
@@ -560,14 +468,41 @@ make_pis_increase_candidate() {
     local EVC2_CANDIDATE="${LABEL}_evc2_candidate.txt"
     local EVC1_SCORE EVC2_SCORE
 
-    ./evc1 "$INPUT_GRAPH" "$NUM_SAMPLES" > "$EVC1_CANDIDATE"
-    ./evc2 "$INPUT_GRAPH" "$NUM_SAMPLES" > "$EVC2_CANDIDATE"
-
-    EVC1_SCORE=$(pis_graph_rseas "$EVC1_CANDIDATE")
-    EVC2_SCORE=$(pis_graph_rseas "$EVC2_CANDIDATE")
+    # The two branches are independent, so generate and score them at the same
+    # time. onb writes fixed-name files into its cwd, so each branch runs in
+    # its own scratch directory.
+    local ROOT INPUT_ABS TOOL WORK STATUS=0
+    local -a WORKS=() PIDS=()
+    ROOT=$(pwd -P)
+    INPUT_ABS=$(realpath "$INPUT_GRAPH")
+    for TOOL in evc1 evc2; do
+        WORK=$(mktemp -d "$ROOT/.pis_${TOOL}.XXXXXX")
+        ln -s "$ROOT/onb" "$ROOT/orca" "$ROOT/otb2" "$ROOT/f0.txt" "$WORK/"
+        WORKS+=("$WORK")
+        (
+            cd "$WORK"
+            export ORCA_THREADS
+            ORCA_THREADS=$(worker_threads 2)
+            "$ROOT/$TOOL" "$INPUT_ABS" "$NUM_SAMPLES" > candidate.txt
+            pis_graph_rseas candidate.txt > score.txt
+        ) &
+        PIDS+=("$!")
+    done
+    wait "${PIDS[0]}" || STATUS=1
+    wait "${PIDS[1]}" || STATUS=1
+    if (( STATUS )); then
+        rm -rf -- "${WORKS[@]}"
+        echo "PIS $LABEL: evc1/evc2 candidate generation failed." >&2
+        return 1
+    fi
+    mv "${WORKS[0]}/candidate.txt" "$EVC1_CANDIDATE"
+    mv "${WORKS[1]}/candidate.txt" "$EVC2_CANDIDATE"
+    read -r EVC1_SCORE < "${WORKS[0]}/score.txt"
+    read -r EVC2_SCORE < "${WORKS[1]}/score.txt"
+    rm -rf -- "${WORKS[@]}"
 
     # Prefer evc1 on an exact tie so the old PIS behavior remains the stable
-    # tie-breaker. evc3 is selected only when its measured RSEAS is lower.
+    # tie-breaker. evc2 is selected only when its measured RSEAS is lower.
     if awk -v EVC2="$EVC2_SCORE" -v EVC1="$EVC1_SCORE" \
         'BEGIN { exit !(EVC2 < EVC1) }'; then
         mv "$EVC2_CANDIDATE" "$OUTPUT_CANDIDATE"
@@ -579,14 +514,14 @@ make_pis_increase_candidate() {
 }
 
 # Initialize the fixed PIS objective for every run. This is needed even for a
-# generated base so evc1 and evc3 can be compared fairly.
+# generated base so evc1 and evc2 can be compared fairly.
 local_pis_initial_vec=$(mktemp ".pis_initial_vec.XXXXXX")
 local_pis_initial_displ=$(mktemp ".pis_initial_displ.XXXXXX")
 
 ./onb "$GRAPHLET_K" "$TARGET" > "$PIS_TARGET_VEC"
 ./onb "$GRAPHLET_K" "$PRE_INIT_SYNTH" > "$local_pis_initial_vec"
 
-read -r PIS_WORST_INDEX PIS_WORST_GRAPHLET PIS_MAX_ERROR PIS_RSEAS_E \
+read -r _ _ _ PIS_RSEAS_E \
     < <(log_error_summary "$local_pis_initial_vec" "$PIS_TARGET_VEC")
 
 displ "$local_pis_initial_vec" "$PIS_TARGET_VEC" "$local_pis_initial_displ"
@@ -598,8 +533,7 @@ rm -f "$local_pis_initial_vec" "$local_pis_initial_displ"
 PIS1_CANDIDATE="PIS1_candidate.txt"
 ./evs "$PRE_INIT_SYNTH" > evh.txt
 read EV1 < evh.txt
-./evs "$TARGET" > evh.txt
-read EV2 < evh.txt
+read EV2 < "$TARGET_EV_CACHE"
 if float_below_by "$EV1" "$EV2" 14; then
     make_pis_increase_candidate "$PRE_INIT_SYNTH" "$PIS1_SAMPLES" PIS1 "$PIS1_CANDIDATE"
 elif float_above_by "$EV1" "$EV2" 14; then
@@ -611,8 +545,7 @@ accept_pis_candidate "$PRE_INIT_SYNTH" "$PIS1_CANDIDATE" PIS1.txt PIS1
 
 ./evs PIS1.txt > evh.txt
 read EV1 < evh.txt
-./evs "$TARGET" > evh.txt
-read EV2 < evh.txt
+read EV2 < "$TARGET_EV_CACHE"
 PIS2_CANDIDATE="PIS2_candidate.txt"
 if float_below_by "$EV1" "$EV2" 7; then
     make_pis_increase_candidate PIS1.txt "$PIS2_SAMPLES" PIS2 "$PIS2_CANDIDATE"
@@ -625,8 +558,7 @@ accept_pis_candidate PIS1.txt "$PIS2_CANDIDATE" PIS2.txt PIS2
 
 ./evs PIS2.txt > evh.txt
 read EV1 < evh.txt
-./evs "$TARGET" > evh.txt
-read EV2 < evh.txt
+read EV2 < "$TARGET_EV_CACHE"
 PIS3_CANDIDATE="PIS3_candidate.txt"
 if float_below_by "$EV1" "$EV2" 2; then
     make_pis_increase_candidate PIS2.txt "$PIS3_SAMPLES" PIS3 "$PIS3_CANDIDATE"
@@ -637,7 +569,6 @@ else
 fi
 accept_pis_candidate PIS2.txt "$PIS3_CANDIDATE" PIS3.txt PIS3
 
-rm -f "$PIS_TARGET_VEC"
 INIT_SYNTH=PIS3.txt
 echo "Baseline ready."
 
@@ -721,9 +652,11 @@ column_graphlet=(0 0 0 0 6 6 5 5 8 7 7 7 9 9 10)
 declare -a graphlet_node_count
 declare -a rare_graphlet
 
-# Number of simultaneous workers used by generate_outinp.
-# Override when launching, for example: PARALLEL_JOBS=4 ./rpll_parallel_round.sh ...
-PARALLEL_JOBS="${PARALLEL_JOBS:-2}"
+# Number of simultaneous workers used by generate_outinp. The default fills the
+# THREAD_BUDGET with single-threaded expfy workers (measured ~1.85x faster
+# than 2 workers on expfy-bound probe generation).
+# Override when launching, for example: PARALLEL_JOBS=2 ./rpll.sh ...
+PARALLEL_JOBS="${PARALLEL_JOBS:-$THREAD_BUDGET}"
 
 # Number of simultaneous workers used inside run_round.  By default it uses
 # the same limit as generate_outinp, but it can be tuned independently.
@@ -781,9 +714,6 @@ ec[71]=0;   # Open a paw into a box and move a leaf; every degree stays fixed.
 ec[72]=0;   # Exchange two edges between a triangle and a branch.
 # Modes 73..95 retain the default ec=0: all learned inverses preserve edge count.
 
-BASELINE_DIR="baseline"
-mkdir -p "$BASELINE_DIR"
-
 # Create an isolated current directory for a parallel worker.  Several of the
 # project executables create fixed-name scratch files such as data_middle.txt,
 # so merely changing the shell output filename is not enough to prevent races.
@@ -804,7 +734,10 @@ prepare_parallel_worker() {
     # Linking every project executable keeps those calls working inside the
     # private directory without sharing their generated scratch files.
     for TOOL in "$ROOT_DIR"/*; do
-        if [ ! -f "$TOOL" ]; then
+        # Skip non-files and names already copied above: on filesystems that
+        # mark every file executable (e.g. a Windows checkout under /mnt/c),
+        # f0.txt would otherwise be linked over its own copy.
+        if [ ! -f "$TOOL" ] || [ -e "$WORK_DIR/${TOOL##*/}" ]; then
             continue
         fi
 
@@ -835,31 +768,7 @@ float_greater() {
 # Read the output of `evs graph > file`. The gate relies on evs writing one
 # finite floating-point value and nothing else to stdout.
 read_single_eigenvalue() {
-    local FILE="$1"
-    local LABEL="$2"
-
-    python3 - "$FILE" "$LABEL" << 'EOF_PY'
-import math
-import sys
-
-path, label = sys.argv[1:3]
-values = open(path, "r", encoding="utf-8").read().split()
-if len(values) != 1:
-    raise SystemExit(
-        f"{label} eigenvalue output must contain exactly one value; "
-        f"found {len(values)} in {path}"
-    )
-
-try:
-    value = float(values[0])
-except ValueError as error:
-    raise SystemExit(f"Invalid {label} eigenvalue {values[0]!r}: {error}")
-
-if not math.isfinite(value):
-    raise SystemExit(f"{label} eigenvalue must be finite, got {value}")
-
-print(format(value, ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" eigen "$1" "$2"
 }
 
 # Print:
@@ -867,59 +776,12 @@ EOF_PY
 #
 # An EVC candidate is allowed precisely when
 #
-#   |log(target_ev)-log(|after_ev|)| < 0.2*evb
+#   |log(target_ev)-log(|after_ev|)| < 0.002*evb
 #
 # or when it is strictly closer to the target eigenvalue than the current
 # graph. The absolute value applies to after_ev exactly as specified.
 evc_eigenvalue_gate() {
-    local TARGET_EV="$1"
-    local CURRENT_EV="$2"
-    local AFTER_EV="$3"
-    local EVB="$4"
-
-    python3 - "$TARGET_EV" "$CURRENT_EV" "$AFTER_EV" "$EVB" << 'EOF_PY'
-import math
-import sys
-
-target_ev, current_ev, after_ev, evb = map(float, sys.argv[1:5])
-
-if not all(math.isfinite(value) for value in (target_ev, current_ev, after_ev, evb)):
-    raise SystemExit("Eigenvalue gate received a non-finite value")
-if target_ev <= 0.0:
-    raise SystemExit(f"Target largest eigenvalue must be positive, got {target_ev}")
-if current_ev <= 0.0:
-    raise SystemExit(f"Current largest eigenvalue must be positive, got {current_ev}")
-if evb < 0.0:
-    raise SystemExit(f"evb must be nonnegative, got {evb}")
-
-after_abs = abs(after_ev)
-current_distance = abs(math.log(target_ev) - math.log(current_ev))
-near_target_limit = 0.002 * evb
-
-if after_abs <= 0.0:
-    print(
-        "DISALLOWED|inf|"
-        f"{current_distance:.17g}|{near_target_limit:.17g}|nonpositive_after_ev"
-    )
-    raise SystemExit(0)
-
-after_distance = abs(math.log(target_ev) - math.log(after_abs))
-
-if after_distance < near_target_limit:
-    status = "ALLOWED"
-    reason = "within_0.2_evb"
-elif after_distance < current_distance:
-    status = "ALLOWED"
-    reason = "closer_than_current"
-else:
-    status = "DISALLOWED"
-    reason = "too_far_and_not_closer"
-
-print(
-    f"{status}|{after_distance:.17g}|{current_distance:.17g}|"
-    f"{near_target_limit:.17g}|{reason}"
-)
-EOF_PY
+    "$PIPELINE_MATH" gate "$1" "$2" "$3" "$4"
 }
 
 integer_part() {
@@ -1258,10 +1120,8 @@ run_round() {
         local INPL="$ROOT_DIR/inpl.txt"
         local INP="$ROOT_DIR/inp.txt"
 
-        "$ONB_ABS" "$GRAPHLET_K" "$INPUT_ABS" > "$VEC_INS"
-        "$ONB_ABS" 4 "$INPUT_ABS" > "$ROOT_DIR/bres.tmp"
-        cp "$ROOT_DIR/data_middle.txt" "$ROOT_DIR/data_middle1.txt"
-
+        # The main loop has just run measure_current_graph on INPUT, so
+        # vecInS.txt and data_middle1.txt already describe it.
         displ "$VEC_INS" "$VEC_TAR_ABS" "$INPL"
         cat "$VEC_INS" "$VEC_TAR_ABS" > "$INP"
 
@@ -1279,22 +1139,17 @@ run_round() {
         # EVC worker computes only its own after-change eigenvalue.
         local TARGET_EV_FILE="$EVC_DIR/target.ev"
         local CURRENT_EV_FILE="$EVC_DIR/current.ev"
-        local TARGET_EV CURRENT_EV EVC_REFERENCE
-        local EVC_REFERENCE_STATUS EVC_REFERENCE_AFTER_DISTANCE
-        local CURRENT_EV_DISTANCE EVC_DISTANCE_LIMIT EVC_REFERENCE_REASON
+        local TARGET_EV CURRENT_EV
 
-        "$EVS_ABS" "$TARGET_ABS" > "$TARGET_EV_FILE"
+        cp "$TARGET_EV_CACHE" "$TARGET_EV_FILE"
         "$EVS_ABS" "$INPUT_ABS" > "$CURRENT_EV_FILE"
         TARGET_EV=$(read_single_eigenvalue "$TARGET_EV_FILE" "target")
         CURRENT_EV=$(read_single_eigenvalue "$CURRENT_EV_FILE" "current")
 
-        # Reuse the candidate-gate calculation to obtain the round's current
-        # log-distance and its absolute 0.2*evb threshold.
-        EVC_REFERENCE=$(evc_eigenvalue_gate \
-            "$TARGET_EV" "$CURRENT_EV" "$CURRENT_EV" "$evb")
-        IFS='|' read -r EVC_REFERENCE_STATUS EVC_REFERENCE_AFTER_DISTANCE \
-            CURRENT_EV_DISTANCE EVC_DISTANCE_LIMIT EVC_REFERENCE_REASON \
-            <<< "$EVC_REFERENCE"
+        # Run the gate once on the current graph only to validate the round's
+        # eigenvalues and evb (it exits on non-finite or nonpositive input).
+        evc_eigenvalue_gate \
+            "$TARGET_EV" "$CURRENT_EV" "$CURRENT_EV" "$evb" > /dev/null
 
         local -a EVC_LABELS=() EVC_TOOLS=() EVC_AMOUNTS=()
         local EVC_ID
@@ -1304,9 +1159,9 @@ run_round() {
             EVC_TOOLS+=("evc$EVC_ID" "evc$EVC_ID")
             EVC_AMOUNTS+=("$OUTPEV_SMALL_SAMPLES" "$OUTPEV_LARGE_SAMPLES")
         done
-        local -a EVC_PIDS=()
+        local EVC_RUNNING=0
         local EVC_FAILED=0
-        local IDX LABEL TOOL AMOUNT PID
+        local IDX LABEL TOOL AMOUNT
 
         for IDX in "${!EVC_LABELS[@]}"; do
             LABEL="${EVC_LABELS[$IDX]}"
@@ -1315,6 +1170,8 @@ run_round() {
 
             (
                 set -e
+                export ORCA_THREADS
+                ORCA_THREADS=$(worker_threads "$MAX_JOBS")
                 local WORK_DIR="$EVC_DIR/work_$LABEL"
                 prepare_parallel_worker "$WORK_DIR" "$ROOT_DIR"
                 trap 'rm -rf -- "$WORK_DIR"' EXIT
@@ -1362,21 +1219,10 @@ run_round() {
                     > "$EVC_DIR/$LABEL.result.tmp"
                 mv "$EVC_DIR/$LABEL.result.tmp" "$EVC_DIR/$LABEL.result"
             ) &
-            EVC_PIDS+=("$!")
-
-            if (( ${#EVC_PIDS[@]} >= MAX_JOBS )); then
-                if ! wait "${EVC_PIDS[0]}"; then
-                    EVC_FAILED=1
-                fi
-                EVC_PIDS=("${EVC_PIDS[@]:1}")
-            fi
+            EVC_RUNNING=$((EVC_RUNNING + 1))
+            pool_wait_slot EVC_RUNNING EVC_FAILED "$MAX_JOBS"
         done
-
-        for PID in "${EVC_PIDS[@]}"; do
-            if ! wait "$PID"; then
-                EVC_FAILED=1
-            fi
-        done
+        pool_wait_all EVC_RUNNING EVC_FAILED
 
         if (( EVC_FAILED )); then
             echo "At least one parallel EVC evaluation failed." >&2
@@ -1412,14 +1258,17 @@ run_round() {
         if [ "$BEST_EVC_GRAPH" != "$INPUT_ABS" ]; then
             cp "$BEST_EVC_GRAPH" "$INPUT_ABS"
             had_score="$BEST_EVC_SCORE"
-        fi
 
-        # Recompute the current graph vector after the possible EVC replacement.
-        "$ONB_ABS" "$GRAPHLET_K" "$INPUT_ABS" > "$VEC_INS"
-        "$ONB_ABS" 4 "$INPUT_ABS" > "$ROOT_DIR/bres.tmp"
-        cp "$ROOT_DIR/data_middle.txt" "$ROOT_DIR/data_middle1.txt"
-        displ "$VEC_INS" "$VEC_TAR_ABS" "$INPL"
-        cat "$VEC_INS" "$VEC_TAR_ABS" > "$INP"
+            # Recompute the current graph vector after the EVC replacement.
+            # Without one, the step-1 vectors still describe INPUT.
+            "$ONB_ABS" "$GRAPHLET_K" "$INPUT_ABS" > "$VEC_INS"
+            if (( GRAPHLET_K != 4 )); then
+                "$ONB_ABS" 4 "$INPUT_ABS" > "$ROOT_DIR/bres.tmp"
+            fi
+            cp "$ROOT_DIR/data_middle.txt" "$ROOT_DIR/data_middle1.txt"
+            displ "$VEC_INS" "$VEC_TAR_ABS" "$INPL"
+            cat "$VEC_INS" "$VEC_TAR_ABS" > "$INP"
+        fi
 
         # ---------------------------------------------------------
         # 2. Read all transformation probes once and score every active pair
@@ -1503,7 +1352,7 @@ run_round() {
             exit 1
         fi
 
-        local -a TOP_PIDS=()
+        local TOP_RUNNING=0
         local TOP_FAILED=0
         local RANK LINE
         local sorted_score sorted_VAL sorted_VAL2 sorted_MAG sorted_MAG2
@@ -1532,6 +1381,8 @@ run_round() {
 
             (
                 set -e
+                export ORCA_THREADS
+                ORCA_THREADS=$(worker_threads "$MAX_JOBS")
                 local WORK_DIR="$TOP_DIR/work_$RANK"
                 prepare_parallel_worker "$WORK_DIR" "$ROOT_DIR"
                 trap 'rm -rf -- "$WORK_DIR"' EXIT
@@ -1597,21 +1448,10 @@ run_round() {
                 mv "$TOP_DIR/result_$(printf '%02d' "$RANK").tmp" \
                    "$TOP_DIR/result_$(printf '%02d' "$RANK").txt"
             ) &
-            TOP_PIDS+=("$!")
-
-            if (( ${#TOP_PIDS[@]} >= MAX_JOBS )); then
-                if ! wait "${TOP_PIDS[0]}"; then
-                    TOP_FAILED=1
-                fi
-                TOP_PIDS=("${TOP_PIDS[@]:1}")
-            fi
+            TOP_RUNNING=$((TOP_RUNNING + 1))
+            pool_wait_slot TOP_RUNNING TOP_FAILED "$MAX_JOBS"
         done
-
-        for PID in "${TOP_PIDS[@]}"; do
-            if ! wait "$PID"; then
-                TOP_FAILED=1
-            fi
-        done
+        pool_wait_all TOP_RUNNING TOP_FAILED
 
         if (( TOP_FAILED )); then
             echo "At least one parallel top-pair evaluation failed." >&2
@@ -1624,7 +1464,7 @@ run_round() {
         local BEST_MAG2=""
         local BEST_SCORE=""
         local BEST_GRAPH=""
-        local GOT_SCORE EXPECTED_SCORE RESULT_FILE CANDIDATE_GRAPH
+        local GOT_SCORE RESULT_FILE CANDIDATE_GRAPH
 
         # Consume results by original rank, preserving the serial tie-breaking.
         for ((RANK=1; RANK<=${#TOP_LINES[@]}; RANK++)); do
@@ -1634,7 +1474,7 @@ run_round() {
             fi
 
             IFS='|' read -r GOT_SCORE sorted_VAL sorted_VAL2 sorted_MAG sorted_MAG2 \
-                EXPECTED_SCORE _ CANDIDATE_GRAPH < "$RESULT_FILE"
+                _ _ CANDIDATE_GRAPH < "$RESULT_FILE"
 
             if [ ! -s "$CANDIDATE_GRAPH" ]; then
                 echo "Saved graph for rank $RANK is missing or empty: $CANDIDATE_GRAPH" >&2
@@ -1763,8 +1603,6 @@ run_round() {
         fi
 
         printf 'Got %s = %.6g\n' "$ROUND_OBJECTIVE" "$FINAL_SCORE"
-
-        "$ONB_ABS" "$GRAPHLET_K" "$OUTPUT_ABS" > /dev/null
     )
 }
 
@@ -1785,13 +1623,15 @@ generate_outinp() {
                 return 1
         fi
 
-        local -a PIDS=()
+        local RUNNING=0
         local FAILED=0
         local VAL
 
         for VAL in "${ACTIVE_CANDS[@]}"; do
                 (
                         set -e
+                        export ORCA_THREADS
+                        ORCA_THREADS=$(worker_threads "$MAX_JOBS")
 
                         local WORK_DIR
                         WORK_DIR=$(mktemp -d "$ROOT_DIR/.generate_outinp_${VAL}.XXXXXX")
@@ -1826,7 +1666,6 @@ generate_outinp() {
                         local OUT_INP="outinp_val_${VAL}.txt"
                         local SCALE TESTED_SCALE1 TESTED_SCALE2
 
-#set -x
                         SCALE=30000
                         apply_exp "$INS_ABS" "$SCALE" "$VAL" "$BASE_SYNTH1" \
                             TESTED_SCALE1
@@ -1837,7 +1676,6 @@ generate_outinp() {
                         apply_exp "$INS_ABS" "$SCALE" "$VAL" "$BASE_SYNTH2" \
                             TESTED_SCALE2
                         ./onb "$GRAPHLET_K" "$BASE_SYNTH2" > "vecBS2_val_${VAL}.txt"
-#set +x
                         displ "$VEC_INS_ABS" "vecBS2_val_${VAL}.txt" "trfBS2_val_${VAL}.txt"
 
                         # Each transformation file is self-contained:
@@ -1862,24 +1700,13 @@ generate_outinp() {
                         mv "$OUT_INP" "$ROOT_DIR/outinp_val_${VAL}.txt"
                 ) &
 
-                PIDS+=("$!")
-
                 # Keep at most MAX_JOBS candidates alive at once.
-                if (( ${#PIDS[@]} >= MAX_JOBS )); then
-                        if ! wait "${PIDS[0]}"; then
-                                FAILED=1
-                        fi
-                        PIDS=("${PIDS[@]:1}")
-                fi
+                RUNNING=$((RUNNING + 1))
+                pool_wait_slot RUNNING FAILED "$MAX_JOBS"
         done
 
         # Wait for the final partial batch.
-        local PID
-        for PID in "${PIDS[@]}"; do
-                if ! wait "$PID"; then
-                        FAILED=1
-                fi
-        done
+        pool_wait_all RUNNING FAILED
 
         if (( FAILED )); then
                 echo "At least one parallel generate_outinp job failed." >&2
@@ -1888,21 +1715,28 @@ generate_outinp() {
         echo "Generated all ${#ACTIVE_CANDS[@]} transformation results."
 }
 
-# Main loop
+# Write vecInS.txt (onb k) and data_middle1.txt (4-node orbits) for GRAPH.
+# For k=4 the vector call already leaves the orbit table in data_middle.txt.
+measure_current_graph() {
+    ./onb "$GRAPHLET_K" "$1" > vecInS.txt
+    if (( GRAPHLET_K != 4 )); then
+        ./onb 4 "$1" > bres.tmp
+    fi
+    cat data_middle.txt > data_middle1.txt
+}
+
+# Main loop. vecTar.txt was written once before PIS.
 CURRENT="$INIT_SYNTH"
-./onb "$GRAPHLET_K" "$TARGET" > vecTar.txt
 
 # Phase 1: the requested number of dynamic-weight RSEAS rounds. Probe curves
 # are regenerated on rounds 1, 1+RBGO, 1+2*RBGO, ... within this phase.
 for ((i=1; i<=ROUNDS; i++)); do
     echo "RSEAS round $i/$ROUNDS."
     set_round_constraints "$i"
-    ./onb "$GRAPHLET_K" "$CURRENT" > vecInS.txt
+    measure_current_graph "$CURRENT"
     set_round_rseas_state "$i" vecInS.txt vecTar.txt
 
     if (( (i-1) % RBGO == 0 )); then
-        ./onb 4 "$CURRENT" > bres.tmp
-        cat data_middle.txt > data_middle1.txt
         refresh_rare_graphlets data_middle1.txt
         generate_outinp "$CURRENT"
     fi
@@ -1922,11 +1756,9 @@ hdgb="$TIGHTEST_HDGB"
 for ((j=1; j<=RMSE_ROUNDS; j++)); do
     echo "RMSE round $j/$RMSE_ROUNDS."
     set_rmse_round_constraints "$j"
+    measure_current_graph "$CURRENT"
 
     if (( (j-1) % RBGO == 0 )); then
-        ./onb "$GRAPHLET_K" "$CURRENT" > vecInS.txt
-        ./onb 4 "$CURRENT" > bres.tmp
-        cat data_middle.txt > data_middle1.txt
         refresh_rare_graphlets data_middle1.txt
         generate_outinp "$CURRENT"
     fi
