@@ -166,6 +166,7 @@ the run at budget 4.
 | `onb` | onb.cpp | Run orca + otb2 on an edge list and print the normalized graphlet vector. It also leaves `data_middle.txt` (orbits). |
 | `bnb` | bnb.cpp | Same as onb, but uses BLANT sampling (rpllb, rplld). |
 | `sampled_orbits` | sampled_orbits.cpp | Sampled binary per-node orbit presence, used as expfy's node table (rplld). |
+| `pipeline_math` | pipeline_math.cpp | The scripts' numeric helpers (log displacement, RSEAS/RMSE scores, error summary, eigenvalue checks), byte-identical to the former inline python3 snippets. |
 | `expfy` | expfy.cpp | Apply a transformation mode (1–95, excluding 25 and 26) many times under degree, histogram and graphlet constraints. |
 | `evs` | evs.cpp | Largest adjacency eigenvalue (shifted power iteration). |
 | `evc1`, `evc2` | evc12.cpp | Edge-neighbourhood moves that raise or lower the eigenvalue (evc2 = `-DEVC_DESC`). |

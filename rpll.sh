@@ -6,6 +6,11 @@ source "$SCMD_PROJECT_DIR/pipeline_runtime.sh"
 source "$SCMD_PROJECT_DIR/disabled_config.sh"
 source "$SCMD_PROJECT_DIR/job_pool.sh"
 
+# Numeric helpers (log displacement, RSEAS/RMSE, error summary, eigenvalue
+# checks). pipeline_math.cpp reproduces the former inline python3 snippets
+# byte for byte and starts in ~1 ms instead of ~16 ms.
+PIPELINE_MATH="$SCMD_PROJECT_DIR/pipeline_math"
+
 # Node-dependent work is calibrated to a 1,000-node graph.  EFFECTIVE_N is
 # clamped so small graphs still get enough trials for stable estimates while
 # large graphs cannot make every candidate evaluation arbitrarily expensive.
@@ -124,29 +129,7 @@ configure_graphlet_mode() {
 
 # Log displacement: log(A)-log(B), using LOG_FLOOR for a zero frequency.
 displ() {
-    python3 - "$1" "$2" "$3" "$LOG_FLOOR" "$GRAPHLET_DIM" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b, output_path, log_floor_text, dimension_text = sys.argv[1:6]
-log_floor = float(log_floor_text)
-dimension = int(dimension_text)
-
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) != dimension or len(B) != dimension:
-    raise SystemExit(
-        f"Expected exactly {dimension} graphlet-frequency values; got {len(A)} and {len(B)}"
-    )
-
-def safe_log(value):
-    return math.log(value) if value > 0.0 else log_floor
-
-diff = [safe_log(A[i]) - safe_log(B[i]) for i in range(dimension)]
-open(output_path, "w", encoding="utf-8").write(
-    " ".join(format(value, ".17g") for value in diff) + "\n"
-)
-EOF_PY
+    "$PIPELINE_MATH" displ "$1" "$2" "$3" "$LOG_FLOOR" "$GRAPHLET_DIM"
 }
 
 # Score two GRAPHLET_DIM-coordinate displacement vectors with one fixed RSEAS
@@ -162,39 +145,7 @@ rseas_with_config() {
         return 1
     fi
 
-    python3 - "$FILE_A" "$FILE_B" "$ERROR_RANGE" "$GRAPHLET_DIM" "$@" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b = sys.argv[1:3]
-error_range = float(sys.argv[3])
-dimension = int(sys.argv[4])
-weights = [float(x) for x in sys.argv[5:]]
-
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) < dimension or len(B) < dimension:
-    raise SystemExit(
-        f"Expected at least {dimension} values in each RSEAS vector; got {len(A)} and {len(B)}"
-    )
-if not math.isfinite(error_range) or error_range < 0.0:
-    raise SystemExit("RSEAS error range must be a finite nonnegative number")
-if len(weights) != dimension or any((not math.isfinite(w) or w <= 0.0) for w in weights):
-    raise SystemExit(f"RSEAS requires {dimension} positive finite weights")
-
-distances = [abs(A[i] - B[i]) for i in range(dimension)]
-maximum_distance = max(distances)
-
-if any(distance > error_range for distance in distances):
-    result = sum(
-        weights[i] * max(0.0, distances[i] - error_range) ** 2
-        for i in range(dimension)
-    )
-else:
-    result = maximum_distance - error_range
-
-print(format(result, ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" rseas "$FILE_A" "$FILE_B" "$ERROR_RANGE" "$GRAPHLET_DIM" "$@"
 }
 
 rseas() {
@@ -204,22 +155,7 @@ rseas() {
 # Equal-weight RMSE used in the polishing phase. This preserves the existing
 # convention sqrt(sum_i (A_i-B_i)^2), now over GRAPHLET_DIM coordinates.
 unit_rmse() {
-    python3 - "$1" "$2" "$GRAPHLET_DIM" << 'EOF_PY'
-import math
-import sys
-
-path_a, path_b = sys.argv[1:3]
-dimension = int(sys.argv[3])
-A = [float(x) for x in open(path_a, encoding="utf-8").read().split()]
-B = [float(x) for x in open(path_b, encoding="utf-8").read().split()]
-if len(A) < dimension or len(B) < dimension:
-    raise SystemExit(
-        f"Expected at least {dimension} values in each RMSE vector; got {len(A)} and {len(B)}"
-    )
-
-value = sum((A[i] - B[i]) ** 2 for i in range(dimension))
-print(format(math.sqrt(value), ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" rmse "$1" "$2" "$GRAPHLET_DIM"
 }
 
 # run_round sets ROUND_OBJECTIVE to RSEAS or RMSE.  Bash's dynamic scoping and
@@ -242,42 +178,7 @@ log_error_summary() {
     local GRAPHLET_ID_CSV
     GRAPHLET_ID_CSV=$(IFS=,; echo "${GRAPHLET_IDS[*]}")
 
-    python3 - "$1" "$2" "$LOG_FLOOR" "$GRAPHLET_DIM" "$GRAPHLET_ID_CSV" << 'EOF_PY'
-import math
-import sys
-
-current_path, target_path, log_floor_text, dimension_text, graphlet_ids_text = sys.argv[1:6]
-log_floor = float(log_floor_text)
-dimension = int(dimension_text)
-graphlet_ids = [int(x) for x in graphlet_ids_text.split(",") if x]
-
-current = [float(x) for x in open(current_path, encoding="utf-8").read().split()]
-target = [float(x) for x in open(target_path, encoding="utf-8").read().split()]
-if len(current) != dimension or len(target) != dimension:
-    raise SystemExit(
-        f"Expected exactly {dimension} graphlet frequencies; got {len(current)} and {len(target)}"
-    )
-if len(graphlet_ids) != dimension:
-    raise SystemExit("Internal graphlet-ID list has the wrong length")
-
-def safe_log(value):
-    return math.log(value) if value > 0.0 else log_floor
-
-distances = [
-    abs(safe_log(current[i]) - safe_log(target[i]))
-    for i in range(dimension)
-]
-worst_index = max(range(dimension), key=lambda index: distances[index])
-maximum_distance = distances[worst_index]
-error_range = 0.75 * maximum_distance
-
-print(
-    worst_index,
-    graphlet_ids[worst_index],
-    format(maximum_distance, ".17g"),
-    format(error_range, ".17g"),
-)
-EOF_PY
+    "$PIPELINE_MATH" errsum "$1" "$2" "$LOG_FLOOR" "$GRAPHLET_DIM" "$GRAPHLET_ID_CSV"
 }
 
 set_round_rseas_state() {
@@ -867,31 +768,7 @@ float_greater() {
 # Read the output of `evs graph > file`. The gate relies on evs writing one
 # finite floating-point value and nothing else to stdout.
 read_single_eigenvalue() {
-    local FILE="$1"
-    local LABEL="$2"
-
-    python3 - "$FILE" "$LABEL" << 'EOF_PY'
-import math
-import sys
-
-path, label = sys.argv[1:3]
-values = open(path, "r", encoding="utf-8").read().split()
-if len(values) != 1:
-    raise SystemExit(
-        f"{label} eigenvalue output must contain exactly one value; "
-        f"found {len(values)} in {path}"
-    )
-
-try:
-    value = float(values[0])
-except ValueError as error:
-    raise SystemExit(f"Invalid {label} eigenvalue {values[0]!r}: {error}")
-
-if not math.isfinite(value):
-    raise SystemExit(f"{label} eigenvalue must be finite, got {value}")
-
-print(format(value, ".17g"))
-EOF_PY
+    "$PIPELINE_MATH" eigen "$1" "$2"
 }
 
 # Print:
@@ -904,54 +781,7 @@ EOF_PY
 # or when it is strictly closer to the target eigenvalue than the current
 # graph. The absolute value applies to after_ev exactly as specified.
 evc_eigenvalue_gate() {
-    local TARGET_EV="$1"
-    local CURRENT_EV="$2"
-    local AFTER_EV="$3"
-    local EVB="$4"
-
-    python3 - "$TARGET_EV" "$CURRENT_EV" "$AFTER_EV" "$EVB" << 'EOF_PY'
-import math
-import sys
-
-target_ev, current_ev, after_ev, evb = map(float, sys.argv[1:5])
-
-if not all(math.isfinite(value) for value in (target_ev, current_ev, after_ev, evb)):
-    raise SystemExit("Eigenvalue gate received a non-finite value")
-if target_ev <= 0.0:
-    raise SystemExit(f"Target largest eigenvalue must be positive, got {target_ev}")
-if current_ev <= 0.0:
-    raise SystemExit(f"Current largest eigenvalue must be positive, got {current_ev}")
-if evb < 0.0:
-    raise SystemExit(f"evb must be nonnegative, got {evb}")
-
-after_abs = abs(after_ev)
-current_distance = abs(math.log(target_ev) - math.log(current_ev))
-near_target_limit = 0.002 * evb
-
-if after_abs <= 0.0:
-    print(
-        "DISALLOWED|inf|"
-        f"{current_distance:.17g}|{near_target_limit:.17g}|nonpositive_after_ev"
-    )
-    raise SystemExit(0)
-
-after_distance = abs(math.log(target_ev) - math.log(after_abs))
-
-if after_distance < near_target_limit:
-    status = "ALLOWED"
-    reason = "within_0.2_evb"
-elif after_distance < current_distance:
-    status = "ALLOWED"
-    reason = "closer_than_current"
-else:
-    status = "DISALLOWED"
-    reason = "too_far_and_not_closer"
-
-print(
-    f"{status}|{after_distance:.17g}|{current_distance:.17g}|"
-    f"{near_target_limit:.17g}|{reason}"
-)
-EOF_PY
+    "$PIPELINE_MATH" gate "$1" "$2" "$3" "$4"
 }
 
 integer_part() {

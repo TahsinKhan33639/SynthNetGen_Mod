@@ -7,7 +7,8 @@ initialize_pipeline_run() {
     local NODE_COUNTER="${2:-orca}"
     local TOOL TMP_PARENT
     local -a REQUIRED_TOOLS=(cleanup evs evc1 evc2 evc3
-        bxk4f_rseas bxk4f_rmse bxk4one_rseas bxk4one_rmse "$COUNTER" "$NODE_COUNTER")
+        bxk4f_rseas bxk4f_rmse bxk4one_rseas bxk4one_rmse pipeline_math
+        "$COUNTER" "$NODE_COUNTER")
 
     TARGET0=$(realpath -e -- "$TARGET0") || return 1
     FINAL=$(realpath -m -- "$FINAL") || return 1

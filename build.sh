@@ -24,6 +24,7 @@ build expfy         expfy.cpp
 build onb           onb.cpp
 build bnb           bnb.cpp
 build sampled_orbits sampled_orbits.cpp
+build pipeline_math pipeline_math.cpp
 build gen_deg2      gen_deg2.cpp
 
 build bxk4f_rseas   bxk4f_rseas.cpp -pthread

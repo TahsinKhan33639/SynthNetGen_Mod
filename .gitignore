@@ -18,6 +18,7 @@ otb2
 cleanup
 bnb
 sampled_orbits
+pipeline_math
 bxk4f_rseas
 bxk4f_rmse
 bxk4one_rseas
